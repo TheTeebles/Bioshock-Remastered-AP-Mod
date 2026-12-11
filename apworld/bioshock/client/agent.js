@@ -53,7 +53,7 @@
  */
 'use strict';
 
-const AGENT_VERSION = '2026-10-24.6';
+const AGENT_VERSION = '2026-12-11.1';
 const GAME = 'BioshockHD.exe';
 
 // Engine addresses for running commands. Only measured on the Steam build so far.
@@ -184,6 +184,12 @@ function detail(message) {
 const build = BUILDS[mod.size] || { name: `unknown (module size ${mod.size})`, exec: STEAM_EXEC };
 const execInfo = build.exec;
 detail(`agent ${AGENT_VERSION}, build: ${build.name}`);
+if (BUILDS[mod.size] === undefined) {
+  // BioShock: Legacy Edition (the free update of 2026-12-10) replaced the Steam exe. Until its addresses are added to
+  // BUILDS, say so plainly: most of what the agent does is turned off on a build it does not know.
+  log(`this build of the game (module size ${mod.size}) is not one the agent knows yet. If Steam updated BioShock ` +
+    '(Legacy Edition), this version of the BioShock apworld does not support it yet');
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Reading memory

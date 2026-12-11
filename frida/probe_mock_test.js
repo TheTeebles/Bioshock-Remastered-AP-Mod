@@ -586,6 +586,23 @@ test('stock() lists each shop with the values of its own properties', () => {
   assert.strictEqual(rt.context.stock('^Nope$'), 'no shops loaded here');
 });
 
+test('port() finds the tables again by their contents and portReport() prints a build entry', () => {
+  const rt = startedProbe();
+  assert.strictEqual(rt.context.port(), 'done');
+  const text = rt.logs.join('\n');
+  assert.match(text, /port: names at module\+0x/);
+  assert.match(text, /port: objects at module\+0x/);
+  assert.match(text, /port: level-tick signature: \d+ match/);
+  assert.match(text, /port: done/);
+  assert.strictEqual(rt.context.portReport(), 'printed');
+  assert.match(rt.logs.join('\n'), /objects: \{ objects: 0x[0-9a-f]+, names: 0x[0-9a-f]+/);
+});
+
+test('port() stops early and says why without an object table', () => {
+  const rt = startedProbe({ gobjects: false });
+  assert.strictEqual(rt.context.port(), 'stopped: no object table');
+});
+
 test('garden() and gardenItem() say so when no Gatherer\'s Garden is loaded', () => {
   const rt = startedProbe();
   assert.strictEqual(rt.context.garden(), "no Gatherer's Garden loaded here");

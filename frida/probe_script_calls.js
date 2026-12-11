@@ -120,7 +120,7 @@
 'use strict';
 
 const GAME = 'BioshockHD.exe';
-const PROBE_VERSION = '2026-10-24.1';
+const PROBE_VERSION = '2026-12-11.1';
 const mod = Process.getModuleByName(GAME);
 const base = mod.base;
 
@@ -2111,7 +2111,7 @@ globalThis.deadStat = function (n, nameText = 'APCheckNothing') {
 
 // Every script function the game runs goes through the function DeathLink calls (module+0x736070): the object in
 // ecx, and one argument, the call's frame, with the function at frame+4.
-const SCRIPT_RUN = 0x736070;
+let SCRIPT_RUN = 0x736070; // port() moves it on another build
 const SCRIPT_RUN_START = 0x81EC8B55; // push ebp; mov ebp, esp; sub esp, ...
 const scriptTrace = { hook: null, started: 0, warm: null, counts: null, names: new Map(), skip: null, replaced: false };
 
@@ -2249,7 +2249,7 @@ globalThis.whoCallsStop = function () {
 // ---- Touch: a station that sends its check and closes, with no menu ----
 
 // UShockPlayer::BeginWeaponUpgradeInteraction, which opens the menu (what the script native's stub calls).
-const OPEN_UPGRADE_MENU = 0x1dbf70;
+let OPEN_UPGRADE_MENU = 0x1dbf70; // port() moves it on another build
 const OPEN_UPGRADE_MENU_START = 0x64EC8B55; // push ebp; mov ebp, esp; mov eax, fs:[0]
 const touching = { replaced: false, finish: null };
 
@@ -2659,7 +2659,7 @@ onEnter (GumInvocationContext * ic)
 
 // Calls waiting for the game thread: the game's script must only ever run there.
 const onGameThread = [];
-const DELTA_FUNCTION = 0x53D850; // the game-thread function the agent hooks on the Steam build
+let DELTA_FUNCTION = 0x53D850; // the game-thread function the agent hooks on the Steam build (port() moves it)
 let gameThreadHook = null;
 
 function runOnGameThread(job) {
@@ -4844,9 +4844,400 @@ globalThis.hub = function (n = 0, functionName = 'latentExecute') {
   return 'queued for the game thread; the result follows';
 };
 
+// ---- porting to another build of the game (BioShock: Legacy Edition, 2026-12-11) ----
+//
+// The agent knows the Steam 1.0.127355 build by its module size and keeps a few fixed addresses for it. port()
+// finds each of them again on whatever build is running, by what the thing is rather than where it was, and
+// portReport() prints them as an entry for the agent's BUILDS table. Everything here reads only, apart from
+// events() (which port() asks for) watching the player's functions for one second.
+
+const OLD_STEAM = {
+  size: 23556096,
+  enginePtrRva: 0x1375368, engineVtableRva: 0xE0DFF4, engineExecRva: 0x4C5970, execThisOffset: 0x40,
+  deltaFnRva: 0x53D850, objects: 0x139042C, names: 0x13904EC,
+  level: 0x1386004, loading: 0x1356680, inGame: 0x1356620, fontainePhase: 0x1356200,
+  processEvent: 0x736070, openUpgradeMenu: 0x1dbf70,
+};
+// The starting bytes each function had on the old build (little-endian words), to see whether it stayed put.
+const OLD_STARTS = {
+  deltaFnRva: null, // checked by its signature instead
+  engineExecRva: null,
+  processEvent: [0x81EC8B55, 0x000400EC],
+  openUpgradeMenu: [0x64EC8B55],
+};
+const PORT_DELTA_SIGNATURE =
+  '55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 44 53 56 8B F1 ' +
+  'C7 45 E4 00 00 00 00 57 89 75 DC 8B 46 44 8B 38';
+const PORT_PROCESS_EVENT_SIGNATURE = '55 8B EC 81 EC 00 04 00 00'; // push ebp; mov ebp, esp; sub esp, 0x400
+const NATIVE_BODY = 0xc0; // a native UFunction's C++ body (agent.js NATIVE_ENTRY)
+const ported = {};
+
+function codeRanges() {
+  return mod.enumerateRanges('r-x');
+}
+
+function inCodeRange(p) {
+  return p !== null && codeRanges().some((r) => p.compare(r.base) >= 0 && p.compare(r.base.add(r.size)) < 0);
+}
+
+function inModuleRange(p) {
+  return p !== null && p.compare(base) >= 0 && p.compare(base.add(mod.size)) < 0;
+}
+
+function offsetOf(p) {
+  return p === null ? null : p.sub(base).toUInt32();
+}
+
+function scanCode(pattern, limit = 20) {
+  const hits = [];
+  for (const range of codeRanges()) {
+    for (const match of Memory.scanSync(range.base, range.size, pattern)) {
+      hits.push(match.address);
+      if (hits.length >= limit) {
+        return hits;
+      }
+    }
+  }
+  return hits;
+}
+
+// Every place in the module's own data that holds this exact pointer.
+function dataHolding(pointer, limit = 10) {
+  const v = pointer.toUInt32();
+  const pattern = [0, 8, 16, 24].map((s) => ((v >>> s) & 0xFF).toString(16).padStart(2, '0')).join(' ');
+  const hits = [];
+  for (const range of mod.enumerateRanges('rw-')) {
+    try {
+      for (const match of Memory.scanSync(range.base, range.size, pattern)) {
+        if ((match.address.toUInt32() & 3) === 0) {
+          hits.push(match.address);
+        }
+        if (hits.length >= limit) {
+          return hits;
+        }
+      }
+    } catch (e) {
+      // a range that cannot be scanned
+    }
+  }
+  return hits;
+}
+
+function peHeader() {
+  try {
+    return readPeHeader();
+  } catch (e) {
+    return { stamp: null, date: `unreadable (${e.message})`, sections: [] };
+  }
+}
+
+function readPeHeader() {
+  const lfanew = base.add(0x3C).readU32();
+  const nt = base.add(lfanew);
+  const stamp = nt.add(8).readU32();
+  const sections = nt.add(6).readU16();
+  const optionalSize = nt.add(20).readU16();
+  const table = nt.add(24 + optionalSize);
+  const list = [];
+  for (let k = 0; k < sections; k++) {
+    const at = table.add(k * 40);
+    list.push(`${at.readCString(8)} rva ${hex(at.add(12).readU32())} size ${hex(at.add(8).readU32())}`);
+  }
+  return { stamp, date: new Date(stamp * 1000).toISOString(), sections: list };
+}
+
+// The game's engine object: an object of a class named like GameEngine, not a class's default object.
+function findEngineObject() {
+  const total = u32(objects.table.add(4)) || objects.count;
+  for (let index = 0; index < total; index++) {
+    const object = objectAt(index);
+    if (object === null) {
+      continue;
+    }
+    const cls = classNameOf(object) || '';
+    const name = nameOfObject(object) || '';
+    if (/GameEngine$/.test(cls) && !/^Default__/.test(name)) {
+      return { object, cls, name };
+    }
+  }
+  return null;
+}
+
+function checkStart(key, rva) {
+  const words = OLD_STARTS[key];
+  if (!words) {
+    return '';
+  }
+  const at = base.add(rva);
+  const ok = words.every((w, k) => u32(at.add(k * 4)) === w);
+  return ok ? 'starts as on the old build' : `starts ${hexWords(at, 0, words.length * 4)} (old build: ` +
+    `${words.map((w) => w.toString(16).padStart(8, '0')).join(' ')})`;
+}
+
+globalThis.port = function () {
+  log(`port: probe ${PROBE_VERSION}, module size ${mod.size} (old Steam build ${OLD_STEAM.size}, ` +
+    `${mod.size === OLD_STEAM.size ? 'the same size' : `${mod.size - OLD_STEAM.size} bytes bigger`})`);
+  const pe = peHeader();
+  ported.size = mod.size;
+  ported.stamp = pe.stamp;
+  log(`port: exe built ${pe.date} (stamp ${pe.stamp === null ? '?' : hex(pe.stamp)}), sections: ${pe.sections.join('; ')}`);
+  log(`port: path ${mod.path}`);
+
+  // 1. The name and object tables (found when the probe started, by their contents)
+  ported.names = offsetOf(names.array);
+  log(`port: names at module+${hex(ported.names)} (old ${hex(OLD_STEAM.names)}), text at entry+${hex(names.offset)}`);
+  if (objects.table === null) {
+    log('port: no object table, so nothing more can be found. Please send this log.');
+    return 'stopped: no object table';
+  }
+  ported.objects = offsetOf(objects.table);
+  ported.objectName = objects.nameOffset;
+  ported.objectClass = objects.classOffset;
+  log(`port: objects at module+${hex(ported.objects)} (old ${hex(OLD_STEAM.objects)}), name at object+` +
+    `${hex(objects.nameOffset)} (old 0x28), class at object+${hex(objects.classOffset)} (old 0x30)`);
+  if (objects.layout !== null) {
+    ported.structChildren = objects.layout.childrenOffset;
+    ported.fieldNext = objects.layout.nextOffset;
+    ported.propertyOffset = objects.propertyOffset;
+    if (objects.superOffset === undefined) {
+      objects.superOffset = findSuperOffset();
+    }
+    ported.classSuper = objects.superOffset;
+    log(`port: children at class+${hex(ported.structChildren)} (old 0x5c), next at field+${hex(ported.fieldNext)} ` +
+      `(old 0x44), property offset at property+${hex(ported.propertyOffset)} (old 0x74), super at class+` +
+      `${ported.classSuper === null ? '?' : hex(ported.classSuper)} (old 0x40)`);
+  }
+  const dataDelta = ported.objects - OLD_STEAM.objects;
+  log(`port: the object table moved by ${dataDelta >= 0 ? '+' : '-'}${hex(Math.abs(dataDelta))}`);
+
+  // 2. The level-tick function, by its signature
+  const ticks = scanCode(PORT_DELTA_SIGNATURE);
+  log(`port: level-tick signature: ${ticks.length} match(es) ${ticks.map(rel).join(', ')} (old ` +
+    `module+${hex(OLD_STEAM.deltaFnRva)})`);
+  if (ticks.length === 1) {
+    ported.deltaFnRva = offsetOf(ticks[0]);
+    DELTA_FUNCTION = ported.deltaFnRva;
+  }
+
+  // 3. The engine: its object, its vtable, the global that points at it, and the FExec part commands go to
+  const engine = findEngineObject();
+  if (engine === null) {
+    log('port: no GameEngine object in the object table');
+  } else {
+    const vtable = pointerAt(engine.object);
+    ported.engineVtableRva = inModuleRange(vtable) ? offsetOf(vtable) : null;
+    log(`port: engine ${engine.name} (${engine.cls}) at ${engine.object}, vtable ${vtable === null ? '?' : rel(vtable)} ` +
+      `(old module+${hex(OLD_STEAM.engineVtableRva)})`);
+    const holders = dataHolding(engine.object);
+    log(`port: the engine pointer is kept at ${holders.map(rel).join(', ') || 'nowhere in the module'} ` +
+      `(old module+${hex(OLD_STEAM.enginePtrRva)}, predicted module+${hex(OLD_STEAM.enginePtrRva + dataDelta)})`);
+    const inside = holders.filter(inModuleRange).map(offsetOf);
+    if (inside.length > 0) {
+      const predicted = OLD_STEAM.enginePtrRva + dataDelta;
+      inside.sort((a, b) => Math.abs(a - predicted) - Math.abs(b - predicted));
+      ported.enginePtrRva = inside[0];
+    }
+    // Sub-objects with a vtable of their own: the FExec one was at +0x40, its slot 0 being UGameEngine::Exec
+    const parts = [];
+    for (let at = 0x4; at <= 0x80; at += 4) {
+      const sub = pointerAt(engine.object.add(at));
+      if (inModuleRange(sub) && !inCodeRange(sub)) {
+        const slot0 = pointerAt(sub);
+        if (inCodeRange(slot0)) {
+          parts.push({ at, sub, slot0 });
+        }
+      }
+    }
+    log(`port: engine parts with a vtable: ${parts.map((p) => `+${hex(p.at)} vtable ${rel(p.sub)} slot 0 ` +
+      `${rel(p.slot0)}`).join('; ') || 'none'}`);
+    const exec = parts.find((p) => p.at === OLD_STEAM.execThisOffset) || null;
+    if (exec !== null) {
+      ported.execThisOffset = exec.at;
+      ported.engineExecRva = offsetOf(exec.slot0);
+      log(`port: Exec (FExec slot 0 at engine+0x40) at ${rel(exec.slot0)} (old module+${hex(OLD_STEAM.engineExecRva)})`);
+    } else {
+      log('port: nothing at engine+0x40 looks like the FExec part; the parts above show where it went');
+    }
+  }
+
+  // 4. Native C++ bodies of script functions: the station menu, and the two HUD redraws the agent calls
+  for (const [cls, fname, key] of [['ShockPlayer', 'BeginWeaponUpgradeInteraction', 'openUpgradeMenu'],
+    ['ShockPlayer', 'ConfirmWeaponUpgrade', null], ['ShockPlayer', 'UpdateUIStats', null],
+    ['ShockPlayer', 'UpdateUIBioAmmoBank', null], ['ShockPlayer', 'ShowBathysphereUI', null]]) {
+    const found = findFunction(cls, fname);
+    if (found.error) {
+      log(`port: ${cls}.${fname}: ${found.error}`);
+      continue;
+    }
+    const body = pointerAt(found.function.add(NATIVE_BODY));
+    const note = key ? ` (old module+${hex(OLD_STEAM[key])})` : '';
+    log(`port: ${found.owner}.${fname}: native body ${inCodeRange(body) ? rel(body) : 'none'}${note}`);
+    if (key && inCodeRange(body)) {
+      ported[key] = offsetOf(body);
+      log(`port:   ${checkStart(key, ported[key])}`);
+    }
+  }
+  if (ported.openUpgradeMenu !== undefined) {
+    OPEN_UPGRADE_MENU = ported.openUpgradeMenu;
+  }
+
+  // 5. ProcessEvent: its prologue (sub esp, 0x400) is rare. events() confirms which one, live
+  const events = scanCode(PORT_PROCESS_EVENT_SIGNATURE, 40);
+  log(`port: ${events.length} function(s) open with sub esp, 0x400: ${events.map(rel).join(', ')} ` +
+    `(old ProcessEvent module+${hex(OLD_STEAM.processEvent)}, predicted near ` +
+    `module+${hex(OLD_STEAM.processEvent + ((ported.engineExecRva || OLD_STEAM.engineExecRva) - OLD_STEAM.engineExecRva))})`);
+
+  // 6. Object layout the agent relies on, read by property name where the engine names the field
+  const expect = [
+    ['Actor', 'Level', 0xF8], ['Controller', 'Pawn', 0x450], ['Pawn', 'Controller', 0x450],
+    ['PlayerController', 'Player', 0x590], ['PlayerController', 'myHUD', 0x71C], ['HUD', 'PlayerOwner', 0x470],
+    ['Pawn', 'Health', 0x57C],
+  ];
+  ported.layout = {};
+  for (const [cls, prop, old] of expect) {
+    const learned = learnAnyClass(cls);
+    const p = learned.error ? undefined : learned.properties.get(prop);
+    const now = p === undefined ? null : p.offset;
+    ported.layout[`${cls}.${prop}`] = now;
+    log(`port: ${cls}.${prop} at +${now === null ? '? (not a named property)' : hex(now)} (old ${hex(old)})` +
+      `${now !== null && now !== old ? '  <-- MOVED' : ''}`);
+  }
+  for (const pattern of ['Health', 'EVE|BioAmmo', 'Credits|Dollars|Money', 'ADAM']) {
+    const learned = learnAnyClass(PLAYER_CLASS);
+    if (learned.error) {
+      break;
+    }
+    const hits = [...learned.properties.entries()].filter(([n]) => new RegExp(pattern, 'i').test(n)).slice(0, 8);
+    log(`port: ${PLAYER_CLASS} properties like ${pattern}: ` +
+      `${hits.map(([n, p]) => `${n} +${hex(p.offset)} (${p.owner})`).join(', ') || 'none'}`);
+  }
+  log(`port: old Pawn stat offsets: EVE +0xaf8, dollars +0xaec, ADAM +0xaf4 (compare with the lines above)`);
+
+  // 7. Global state the agent reads (from the LiveSplit autosplitter): predicted by the shift of the data around
+  for (const key of ['level', 'loading', 'inGame', 'fontainePhase']) {
+    const at = base.add(OLD_STEAM[key] + dataDelta);
+    log(`port: ${key}: old module+${hex(OLD_STEAM[key])}, if it moved with the object table module+` +
+      `${hex(OLD_STEAM[key] + dataDelta)} holds ${hexWords(at, 0, 4)}`);
+  }
+  log('port: the level number and the loading flag can be confirmed with loadWatch(); see the steps');
+
+  // 8. The new collectibles (Newspaper and Journal) and anything else new that looks like a pickup
+  log('port: classes (and how many objects of each are in this level) named like the new collectibles:');
+  log(`port:   ${globalThis.classes('Newspaper|Journal|Collectib|Note')}`);
+
+  log('port: done. Now run events() and wait for its report, then portReport()');
+  return 'done';
+};
+
+// While it runs, load a save (or ride the bathysphere): words in the game's data that are 0 before, something
+// else during the load, and 0 again after are the loading flag's candidates. The level number is a word that
+// holds one value before and another after.
+globalThis.loadWatch = function (seconds = 40) {
+  const ranges = mod.enumerateRanges('rw-').filter((r) => r.size <= 0x400000);
+  const watched = ranges.map((r) => {
+    const first = new Uint32Array(r.base.readByteArray(r.size & ~3));
+    return { range: r, first, last: first.slice(), flips: new Uint8Array(first.length), longest: new Uint32Array(first.length),
+      since: new Float64Array(first.length) };
+  });
+  const started = Date.now();
+  log(`loadWatch: watching ${watched.reduce((n, w) => n + w.first.length, 0)} words for ${seconds} s. ` +
+    'Load a save now (or ride a bathysphere) and wait in the new level until the report');
+  const timer = setInterval(() => {
+    const now = Date.now();
+    for (const w of watched) {
+      let words;
+      try {
+        words = new Uint32Array(w.range.base.readByteArray(w.range.size & ~3));
+      } catch (e) {
+        continue;
+      }
+      for (let i = 0; i < words.length; i++) {
+        const zero = words[i] === 0;
+        if (zero !== (w.last[i] === 0)) {
+          if (w.flips[i] < 255) {
+            w.flips[i]++;
+          }
+          if (zero) {
+            w.longest[i] = Math.max(w.longest[i], now - w.since[i]);
+          } else {
+            w.since[i] = now;
+          }
+        }
+        w.last[i] = words[i];
+      }
+    }
+    if (now - started < seconds * 1000) {
+      return;
+    }
+    clearInterval(timer);
+    const loading = [];
+    const level = [];
+    const predicted = OLD_STEAM.loading + ((ported.objects || OLD_STEAM.objects) - OLD_STEAM.objects);
+    const predictedLevel = OLD_STEAM.level + ((ported.objects || OLD_STEAM.objects) - OLD_STEAM.objects);
+    for (const w of watched) {
+      for (let i = 0; i < w.first.length; i++) {
+        const at = w.range.base.add(i * 4);
+        if (w.first[i] === 0 && w.last[i] === 0 && w.flips[i] === 2 && w.longest[i] >= 500) {
+          loading.push({ at, ms: w.longest[i], away: Math.abs(offsetOf(at) - predicted) });
+        }
+        if (w.first[i] !== w.last[i] && w.first[i] > 0 && w.first[i] < 64 && w.last[i] > 0 && w.last[i] < 64) {
+          level.push({ at, from: w.first[i], to: w.last[i], away: Math.abs(offsetOf(at) - predictedLevel) });
+        }
+      }
+    }
+    loading.sort((a, b) => a.away - b.away);
+    level.sort((a, b) => a.away - b.away);
+    log(`loadWatch: ${loading.length} words were 0, then not for a while, then 0 again (nearest the predicted ` +
+      `module+${hex(predicted)} first):`);
+    for (const c of loading.slice(0, 15)) {
+      log(`  ${rel(c.at)} for ${c.ms} ms`);
+    }
+    log(`loadWatch: ${level.length} small numbers that changed (level number candidates, nearest the predicted ` +
+      `module+${hex(predictedLevel)} first):`);
+    for (const c of level.slice(0, 15)) {
+      log(`  ${rel(c.at)} ${c.from} -> ${c.to}`);
+    }
+    if (loading.length > 0 && loading[0].away < 0x100) {
+      ported.loading = offsetOf(loading[0].at);
+    }
+  }, 100);
+  return `watching for ${seconds} s`;
+};
+
+globalThis.portReport = function () {
+  if (processEvent.target !== null) {
+    ported.processEvent = offsetOf(processEvent.target);
+    SCRIPT_RUN = ported.processEvent;
+  }
+  const h = (v) => (v === undefined || v === null ? 'null' : hex(v));
+  const lines = [
+    `  ${ported.size}: {`,
+    `    name: 'Steam Legacy Edition (stamp ${h(ported.stamp)})',`,
+    `    exec: { enginePtrRva: ${h(ported.enginePtrRva)}, engineVtableRva: ${h(ported.engineVtableRva)}, ` +
+      `engineExecRva: ${h(ported.engineExecRva)}, execThisOffset: ${h(ported.execThisOffset)}, ` +
+      `deltaFnRva: ${h(ported.deltaFnRva)} },`,
+    `    loading: [${h(ported.loading)}], // from loadWatch()`,
+    `    objects: { objects: ${h(ported.objects)}, names: ${h(ported.names)}, nameText: ${h(names.offset)}, ` +
+      `objectName: ${h(ported.objectName)}, objectClass: ${h(ported.objectClass)}, classSuper: ${h(ported.classSuper)}, ` +
+      `structChildren: ${h(ported.structChildren)}, fieldNext: ${h(ported.fieldNext)}, ` +
+      `propertyOffset: ${h(ported.propertyOffset)} },`,
+    `    processEvent: { rva: ${h(ported.processEvent)}, start: [${ported.processEvent === undefined ? '' :
+      hexWords(base.add(ported.processEvent), 0, 8).split(' ').map((w) => `0x${w}`).join(', ')}] },`,
+    `    openUpgradeMenu: { rva: ${h(ported.openUpgradeMenu)}, start: ${ported.openUpgradeMenu === undefined ? 'null' :
+      `0x${hexWords(base.add(ported.openUpgradeMenu), 0, 4)}`} },`,
+    `    layout: ${JSON.stringify(ported.layout || {})},`,
+    '  },',
+  ];
+  log('portReport: the build entry for the agent (please send the whole log):');
+  for (const line of lines) {
+    log(line);
+  }
+  return 'printed';
+};
+
 // Each batch step starts with a marker line, so tools/read_batch_logs.py can tell the steps apart in probe_log.txt.
 for (const name of ['globals', 'scriptApi', 'research', 'researchDiff', 'researchTable', 'pickups', 'pickupItem',
-  'nearby', 'hub']) {
+  'nearby', 'hub', 'port', 'loadWatch', 'portReport', 'events', 'check']) {
   const step = globalThis[name];
   if (typeof step === 'function') {
     globalThis[name] = function (...args) {
